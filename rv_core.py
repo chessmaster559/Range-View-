@@ -1,0 +1,145 @@
+"""SemanticSTF range-view frames, LiteUNet construction and shared scoring."""
+
+import importlib.util
+import json
+from functools import lru_cache
+from pathlib import Path, PureWindowsPath
+from zipfile import BadZipFile
+
+import numpy as np
+import torch
+from torch.utils.data import Dataset
+
+
+SHAPE = (64, 2048)
+CLASS_NAMES = (
+    "ignore", "car", "bicycle", "motorcycle", "truck", "other-vehicle",
+    "person", "bicyclist", "motorcyclist", "road", "parking", "sidewalk",
+    "other-ground", "building", "fence", "vegetation", "trunk", "terrain",
+    "pole", "traffic-sign",
+)
+NUM_CLASSES = len(CLASS_NAMES)
+CONFIG_CHANNELS = {"C0": 2, "C1": 5, "C2": 5, "C3": 5}
+
+
+class FrameDataset(Dataset):
+    """Read the original s02 NPZ layout using exactly the given s03 split."""
+
+    def __init__(self, root, weather, split):
+        if weather not in ("dense_fog", "light_fog", "rain", "snow"):
+            raise ValueError(f"Unknown SemanticSTF weather: {weather!r}")
+        if split not in ("train", "val", "test"):
+            raise ValueError(f"Unknown split: {split!r}")
+        processed = Path(root) / "02_processed"
+        manifest = processed / "splits" / f"{weather}_split.json"
+        with manifest.open(encoding="utf-8-sig") as handle:
+            splits = json.load(handle)
+        seen = {}
+        for name in ("train", "val", "test"):
+            if not isinstance(splits.get(name), list):
+                raise ValueError(f"{manifest}: missing list for {name}")
+            for frame_id in splits[name]:
+                if not isinstance(frame_id, str) or not frame_id or (
+                    PureWindowsPath(frame_id).name != frame_id or ":" in frame_id
+                    or frame_id in (".", "..")
+                ):
+                    raise ValueError(f"{manifest}: invalid frame ID {frame_id!r}")
+                key = frame_id.casefold()
+                if key in seen:
+                    raise ValueError(f"{manifest}: frame {frame_id} repeated in {seen[key]} and {name}")
+                seen[key] = name
+        self.ids = sorted(splits[split])
+        self.directory = processed / "rangeview" / weather
+        self.weather = weather
+        self.split = split
+        if not self.ids:
+            raise ValueError(f"{manifest}: empty {split} split")
+        for frame_id in self.ids:
+            path = self.directory / f"{frame_id}.npz"
+            if not path.is_file():
+                raise FileNotFoundError(path)
+
+    def __len__(self):
+        return len(self.ids)
+
+    def __getitem__(self, index):
+        frame_id = self.ids[index]
+        path = self.directory / f"{frame_id}.npz"
+        try:
+            with np.load(path, allow_pickle=False) as frame:
+                distance, intensity, label, mask = (
+                    frame[key] for key in ("range", "intensity", "label", "mask")
+                )
+            if any(a.shape != SHAPE for a in (distance, intensity, label, mask)):
+                raise ValueError(f"expected four arrays of shape {SHAPE}")
+            if mask.dtype != np.bool_ and (
+                mask.dtype.kind not in "ui" or np.any((mask != 0) & (mask != 1))
+            ):
+                raise ValueError("mask must contain boolean or integer 0/1")
+            if label.dtype.kind not in "ui" or label.min() < 0 or label.max() > 20:
+                raise ValueError("expected integer SemanticSTF labels in [0,20]")
+            if distance.dtype.kind not in "uif" or intensity.dtype.kind not in "uif":
+                raise ValueError("range and intensity must be real-valued arrays")
+            mask = mask.astype(bool, copy=False)
+            x = np.stack((distance, intensity)).astype(np.float32, copy=False)
+            if not np.isfinite(x).all() or np.any(x[0] < 0):
+                raise ValueError("range/intensity must be finite and range nonnegative")
+            x[:, ~mask] = 0.0
+            label = label.astype(np.int64, copy=False)
+            label[label == 20] = 0
+        except (OSError, ValueError, EOFError, KeyError, BadZipFile) as error:
+            raise ValueError(f"{path}: {error}") from error
+        return {"id": frame_id, "x": torch.from_numpy(x), "y": torch.from_numpy(label),
+                "mask": torch.from_numpy(mask)}
+
+
+@lru_cache(maxsize=4)
+def legacy_module(root):
+    """Load the original model from the requested experiment, independent of cwd."""
+    source = Path(root).resolve() / "03_code" / "s07_train_joint.py"
+    spec = importlib.util.spec_from_file_location("rv_legacy_s07", source)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def build_model(root, config):
+    return legacy_module(root).LiteUNet(
+        in_ch=CONFIG_CHANNELS[config], n_classes=NUM_CLASSES, width=32,
+        use_denoise_head=False, use_conf_weight=False, use_uncertainty_head=False,
+    )
+
+
+def features(x, mask, config):
+    if CONFIG_CHANNELS[config] == 2:
+        return x.float()
+    from rv_features import range_view_features
+    return range_view_features(x[:, 0].float(), x[:, 1].float(), mask)
+
+
+def frame_confusions(pred, y, valid):
+    """Each physical frame has its own [truth,prediction] histogram, including pred 0."""
+    if pred.shape != y.shape or valid.shape != y.shape or y.ndim != 3:
+        raise ValueError("expected matching (batch,height,width) tensors")
+    valid = valid.bool() & (y > 0) & (y < NUM_CLASSES)
+    offsets = torch.arange(y.shape[0], device=y.device)[:, None, None] * NUM_CLASSES**2
+    encoded = (offsets + y.long() * NUM_CLASSES + pred.long())[valid]
+    counts = np.bincount(encoded.detach().cpu().numpy(), minlength=y.shape[0] * NUM_CLASSES**2)
+    return counts.reshape(-1, NUM_CLASSES, NUM_CLASSES).astype(np.int64, copy=False)
+
+
+def mean_iou(cm, classes=None):
+    """Default macro average is over classes with support in this split's ground truth."""
+    cm = np.asarray(cm)
+    if cm.shape != (NUM_CLASSES, NUM_CLASSES):
+        raise ValueError(f"expected a {NUM_CLASSES}x{NUM_CLASSES} confusion matrix")
+    ground_truth = cm.sum(axis=1)
+    if classes is None:
+        classes = np.flatnonzero(ground_truth[1:]) + 1
+    indices = np.asarray(classes, dtype=np.int64)
+    if indices.ndim != 1 or np.any((indices < 1) | (indices >= NUM_CLASSES)):
+        raise ValueError("classes must be a 1-D sequence of IDs in [1,19]")
+    correct = cm.diagonal()[indices]
+    union = ground_truth[indices] + cm.sum(axis=0)[indices] - correct
+    present = union > 0
+    return float(np.mean(correct[present] / union[present])) if present.any() else float("nan")
