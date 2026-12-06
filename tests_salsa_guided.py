@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import json
 import subprocess
 import sys
@@ -18,7 +19,7 @@ sys.path.insert(0, str(REPO_ROOT / "03_code"))
 sys.path.insert(0, str(REPO_ROOT))
 
 import salsa_model  # noqa: E402
-from rv_core import build_salsa, frame_confusions, legacy_module  # noqa: E402
+from rv_core import build_salsa, frame_confusions, legacy_module, load_structured_config  # noqa: E402
 from rv_eval import compare_from_npz  # noqa: E402
 from rv_salsa_diag import run_diagnose, run_intervene  # noqa: E402
 from rv_train import train_salsa_pair  # noqa: E402
@@ -371,9 +372,31 @@ class SalsaGuidedUnitTests(unittest.TestCase):
             packed = pack_reports(exp_root, repo_dir=fake_repo, tag="unit_test_host")
             report_dir = Path(packed["report_dir"])
             self.assertTrue((report_dir / "ENVIRONMENT.json").is_file())
+            self.assertTrue((report_dir / "runs_metadata" / "dense_fog_SALSA-guided_s42" / "manifest.json").is_file())
+            self.assertTrue((report_dir / "runs_metadata" / "dense_fog_SALSA-guided_s42" / "history.json").is_file())
             self.assertGreater(packed["file_count"], 0)
             packed_suffixes = {p.suffix.lower() for p in report_dir.rglob("*") if p.is_file()}
             self.assertFalse(packed_suffixes & {".pt", ".pth", ".npz"})
+
+            # 7) Verify YAML config fallback + parent EXP_ROOT auto-detection when cloned inside dataset folder
+            yaml_cfg = Path(td) / "yaml_style_config.yaml"
+            yaml_cfg.write_text("exp_id: SALSA\nseed: 42\ntrain_weather: dense_fog\nwidth: 20\n", encoding="utf-8")
+            parsed_cfg = load_structured_config(yaml_cfg)
+            self.assertEqual(parsed_cfg["exp_id"], "SALSA")
+            self.assertEqual(int(parsed_cfg["width"]), 20)
+
+            sub_clone = exp_root / "cloned_repo"
+            sub_clone.mkdir()
+            env_no_root = {k: v for k, v in os.environ.items() if k != "EXP_ROOT"}
+            auto_proc = subprocess.run(
+                [sys.executable, str(REPO_ROOT / "rv_experiment.py"), "check", "--weather", "dense_fog"],
+                cwd=str(sub_clone),
+                env=env_no_root,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(auto_proc.returncode, 0, msg=f"auto check failed:\n{auto_proc.stdout}\n{auto_proc.stderr}")
+            self.assertIn("[EXP_ROOT] auto-detected parent directory:", auto_proc.stdout)
 
 
 if __name__ == "__main__":

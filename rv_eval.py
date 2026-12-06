@@ -17,6 +17,7 @@ from rv_core import (
     features,
     file_sha256,
     legacy_module,
+    load_structured_config,
 )
 
 
@@ -62,7 +63,7 @@ def load_model_with_meta(
     if name in ("B1", "B2", "B2c"):
         disk_name = "B2" if name == "B2c" and not (root / "04_runs" / f"B2c_s{seed}").is_dir() else name
         run = root / "04_runs" / f"{disk_name}_s{seed}"
-        cfg = json.loads((run / "config.yaml").read_text(encoding="utf-8-sig"))
+        cfg = load_structured_config(run / "config.yaml")
         if (cfg["exp_id"], int(cfg["seed"]), cfg["train_weather"]) != (disk_name, seed, train_weather):
             raise ValueError(f"Checkpoint identity mismatch in {run}")
         if bool(cfg.get("prefilter", False)) != (name in ("B2", "B2c")):
@@ -77,6 +78,8 @@ def load_model_with_meta(
         )
         pth = run / "best.pth"
         state = torch.load(pth, map_location="cpu", weights_only=True)
+        if isinstance(state, dict) and "model" in state:
+            state = state["model"]
         model.load_state_dict(state, strict=True)
         return model.to(device).eval(), {
             "model": name,
@@ -125,7 +128,7 @@ def load_model_with_meta(
         if not legacy_pth.is_file():
             raise FileNotFoundError(legacy_pth)
         cfg_file = legacy_dir / "config.yaml"
-        cfg = json.loads(cfg_file.read_text(encoding="utf-8-sig")) if cfg_file.is_file() else {}
+        cfg = load_structured_config(cfg_file) if cfg_file.is_file() else {}
         if cfg:
             if cfg.get("exp_id") not in (None, "SALSA") or int(cfg.get("seed", seed)) != seed:
                 raise ValueError(f"Checkpoint identity mismatch in {legacy_dir}")
@@ -136,6 +139,8 @@ def load_model_with_meta(
             raise ValueError(f"Expected SALSA width=20 in {legacy_dir}, got {width}")
         model = build_salsa(root, variant="SALSA-full", width=width)
         state = torch.load(legacy_pth, map_location="cpu", weights_only=True)
+        if isinstance(state, dict) and "model" in state:
+            state = state["model"]
         model.load_state_dict(state, strict=True)
         return model.to(device).eval(), {
             "model": name,

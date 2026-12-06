@@ -153,6 +153,22 @@ def file_sha256(path):
     return h.hexdigest()
 
 
+def load_structured_config(path):
+    """Read JSON- or YAML-formatted config.yaml robustly across legacy scripts."""
+    text = Path(path).read_text(encoding="utf-8-sig")
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        try:
+            import yaml
+        except ImportError as exc:
+            raise ValueError(f"{path}: failed to parse JSON and PyYAML is not installed") from exc
+        data = yaml.safe_load(text)
+    if not isinstance(data, dict):
+        raise ValueError(f"{path}: expected mapping in config file")
+    return data
+
+
 def runtime_provenance(repo_dir=None, device=None):
     """Return best-effort git/python/torch/cuda metadata without failing offline."""
     repo = Path(repo_dir).resolve() if repo_dir is not None else Path(__file__).resolve().parent

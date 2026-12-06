@@ -382,7 +382,7 @@ def main():
             "pack-reports",
         ),
     )
-    p.add_argument("--root", type=Path, default=Path(os.environ.get("EXP_ROOT", ".")))
+    p.add_argument("--root", type=Path, default=None, help="experiment root holding 02_processed/ and 04_runs/")
     p.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
     p.add_argument("--weather", choices=WEATHERS, default="dense_fog", help="training weather")
     p.add_argument("--weathers", nargs="+", choices=WEATHERS, default=list(WEATHERS))
@@ -424,7 +424,26 @@ def main():
     if min(args.epochs, args.batch, args.repeats) < 1 or len(set(args.seeds)) != len(args.seeds):
         p.error("epochs, batch and repeats must be positive; seeds must be distinct")
 
-    root = args.root.resolve()
+    if args.root is not None:
+        root = args.root.resolve()
+    elif os.environ.get("EXP_ROOT"):
+        root = Path(os.environ["EXP_ROOT"]).resolve()
+    elif args.action == "smoke":
+        root = Path(".").resolve()
+    else:
+        marker = "05_results" if args.action == "pack-reports" else "02_processed"
+        cwd = Path(".").resolve()
+        parent = cwd.parent
+        if (cwd / marker).is_dir():
+            root = cwd
+        elif (parent / marker).is_dir():
+            root = parent
+            print(f"[EXP_ROOT] auto-detected parent directory: {root}")
+        else:
+            raise SystemExit(
+                f"Cannot find {marker}/ under '{cwd}' or '{parent}'. "
+                "Set EXP_ROOT or pass --root <path_to_dataset_host_root>."
+            )
     use_salsa_out = (
         args.action in ("diagnose", "intervene", "fit")
         or (args.models is not None and any(m.startswith("SALSA") for m in args.models))

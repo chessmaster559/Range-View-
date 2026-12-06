@@ -58,9 +58,22 @@ pip install torch --index-url https://download.pytorch.org/whl/cu121
 pip install -r requirements.txt
 ```
 
-### 2.2 准备实验根目录 `EXP_ROOT`
+### 2.2 准备 / 定位实验根目录 `EXP_ROOT`（数据集所在主机常见两种放法）
 
-请准备独立于代码库之外的实验目录（假设路径为 `/path/to/EXP_ROOT`，例如挂载的数据盘或 Google Drive 同步目录），其内部目录结构约定如下：
+假设你的另一台主机上已经存放了 `02_processed/` 与历史基线 `04_runs/`：
+
+- **放法 A（推荐，免配置路径）**：直接进入数据所在根目录克隆本仓库：
+  ```bash
+  cd /path/to/your_dataset_host_root   # 内含 02_processed/ 和 04_runs/
+  git clone --branch main https://github.com/chessmaster559/Range-View-.git
+  cd Range-View-
+  ```
+  当未传 `--root` 且未设置 `EXP_ROOT` 时，`rv_experiment.py` 会自动检查当前目录 `.` 与上一级目录 `..` 是否包含 `02_processed/` 并自动绑定。
+- **放法 B（任意目录独立克隆）**：克隆在任意位置，再显式指定 `EXP_ROOT`（或命令中传 `--root "$EXP_ROOT"`）：
+  - Linux / macOS：`export EXP_ROOT="/path/to/EXP_ROOT"`
+  - Windows PowerShell：`$env:EXP_ROOT = "D:\path\to\EXP_ROOT"`
+
+`EXP_ROOT` 内部目录结构约定如下（与旧脚本完全兼容，支持 JSON 或 YAML 格式的 `config.yaml`）：
 
 ```text
 EXP_ROOT/

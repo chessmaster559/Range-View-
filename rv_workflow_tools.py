@@ -185,7 +185,7 @@ def pack_reports(
     runs_src = root / "04_runs" / "salsa_guided"
     if runs_src.is_dir():
         for run in sorted(p for p in runs_src.iterdir() if p.is_dir()):
-            for name in ("config.yaml", "log.csv"):
+            for name in ("manifest.json", "history.json", "config.yaml", "log.csv"):
                 src_file = run / name
                 if src_file.is_file():
                     rel = Path("runs_metadata") / run.name / name
