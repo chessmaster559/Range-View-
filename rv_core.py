@@ -1,7 +1,9 @@
 """SemanticSTF range-view frames, LiteUNet construction and shared scoring."""
 
+import hashlib
 import importlib.util
 import json
+import sys
 from functools import lru_cache
 from pathlib import Path, PureWindowsPath
 from zipfile import BadZipFile
@@ -19,7 +21,10 @@ CLASS_NAMES = (
     "pole", "traffic-sign",
 )
 NUM_CLASSES = len(CLASS_NAMES)
-CONFIG_CHANNELS = {"C0": 2, "C1": 5, "C2": 5, "C3": 5}
+CONFIG_CHANNELS = {
+    "C0": 2, "C1": 5, "C2": 5, "C3": 5,
+    "SALSA-full": 2, "SALSA-guided": 2, "SALSA": 2,
+}
 
 
 class FrameDataset(Dataset):
@@ -103,7 +108,46 @@ def legacy_module(root):
     return module
 
 
+@lru_cache(maxsize=4)
+def salsa_module(source_root=None):
+    """Load pure SalsaNextLite definitions without importing s23's training config."""
+    candidates = [Path(__file__).resolve().parent / "03_code" / "salsa_model.py"]
+    if source_root is not None:
+        candidates.append(Path(source_root).resolve() / "03_code" / "salsa_model.py")
+    for source in candidates:
+        if source.is_file():
+            spec = importlib.util.spec_from_file_location("rv_salsa_model", source)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            return module
+    raise FileNotFoundError(f"Could not locate 03_code/salsa_model.py in {candidates}")
+
+
+def build_salsa(source_root=None, variant="SALSA-full", width=20, tau=0.20, init_a=0.05):
+    """Instantiate SALSA-full or SALSA-guided with explicit variant checks."""
+    mod = salsa_module(source_root)
+    if variant in ("SALSA", "SALSA-full"):
+        upsample = "bilinear"
+    elif variant == "SALSA-guided":
+        upsample = "range_guided"
+    else:
+        raise ValueError(f"Unknown SALSA variant: {variant!r}")
+    return mod.SalsaNextLite(
+        in_ch=2, n_classes=NUM_CLASSES, width=int(width), upsample=upsample, tau=tau, init_a=init_a
+    )
+
+
+def file_sha256(path):
+    h = hashlib.sha256()
+    with Path(path).open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def build_model(root, config):
+    if config in ("SALSA", "SALSA-full", "SALSA-guided"):
+        return build_salsa(root, variant=config)
     return legacy_module(root).LiteUNet(
         in_ch=CONFIG_CHANNELS[config], n_classes=NUM_CLASSES, width=32,
         use_denoise_head=False, use_conf_weight=False, use_uncertainty_head=False,

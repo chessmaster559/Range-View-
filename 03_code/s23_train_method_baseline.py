@@ -47,6 +47,7 @@ PROG = os.path.join(HERE, ".progress_s23.json")
 sys.path.insert(0, HERE)
 import config_loader as CL
 from s07_train_joint import RangeViewDataset, NUM_CLASSES, miou, count_params, miou_components, global_miou
+from salsa_model import conv_bn_relu, ResidualBlock, DilatedContext, SalsaNextLite
 
 cfg = CL.train()["train"]
 SEEDS = tuple(cfg["seeds"])
@@ -56,60 +57,6 @@ LR = float(cfg["lr"])
 BATCH = 8           # 与 s17 容量对照保持一致以公平对比
 NW = 4
 WIDTH = 20          # 实测 0.475M 参数，介于 LiteUNet(0.118M) 与 CAP10x(1.155M) 之间
-
-
-def conv_bn_relu(in_c, out_c, k=3, stride=1, pad=1, dilation=1):
-    return nn.Sequential(
-        nn.Conv2d(in_c, out_c, k, stride, pad, dilation=dilation, bias=False),
-        nn.BatchNorm2d(out_c), nn.ReLU(inplace=True))
-
-
-class ResidualBlock(nn.Module):
-    """SalsaNext 残差块：主路径两层卷积 + 恒等捷径。"""
-    def __init__(self, ch):
-        super().__init__()
-        self.body = nn.Sequential(conv_bn_relu(ch, ch), nn.Conv2d(ch, ch, 3, 1, 1, bias=False), nn.BatchNorm2d(ch))
-        self.act = nn.ReLU(inplace=True)
-
-    def forward(self, x):
-        return self.act(self.body(x) + x)
-
-
-class DilatedContext(nn.Module):
-    """膨胀上下文模块：并行多尺度膨胀，聚合大感受野（SalsaNext 核心）。"""
-    def __init__(self, ch, dilations=(1, 2, 4, 8, 16)):
-        super().__init__()
-        self.branches = nn.ModuleList([conv_bn_relu(ch, ch // 4, 3, 1, d, d) for d in dilations])
-        self.fuse = conv_bn_relu((ch // 4) * len(dilations), ch, 1, 1, 0)
-
-    def forward(self, x):
-        return self.fuse(torch.cat([b(x) for b in self.branches], 1))
-
-
-class SalsaNextLite(nn.Module):
-    def __init__(self, in_ch=2, n_classes=NUM_CLASSES, width=WIDTH):
-        super().__init__()
-        self.stem = conv_bn_relu(in_ch, width)
-        self.e1 = nn.Sequential(ResidualBlock(width), ResidualBlock(width))
-        self.e2 = nn.Sequential(conv_bn_relu(width, width * 2, stride=2),
-                                ResidualBlock(width * 2), ResidualBlock(width * 2))
-        self.e3 = nn.Sequential(conv_bn_relu(width * 2, width * 4, stride=2),
-                                ResidualBlock(width * 4), ResidualBlock(width * 4))
-        self.ctx = DilatedContext(width * 4)
-        self.d2 = conv_bn_relu(width * 4 + width * 2, width * 2)
-        self.d1 = conv_bn_relu(width * 2 + width, width)
-        self.head = nn.Conv2d(width, n_classes, 1)
-        self.drop = nn.Dropout2d(0.1)
-
-    def forward(self, x):
-        f0 = self.stem(x)
-        f1 = self.e1(f0)
-        f2 = self.e2(f1)
-        f3 = self.e3(f2)
-        f3 = self.ctx(f3)
-        d2 = self.d2(torch.cat([F.interpolate(f3, size=f2.shape[2:], mode="bilinear", align_corners=False), f2], 1))
-        d1 = self.d1(torch.cat([F.interpolate(d2, size=f1.shape[2:], mode="bilinear", align_corners=False), f1], 1))
-        return self.head(self.drop(d1)), None
 
 
 def train_salsa(seed):
