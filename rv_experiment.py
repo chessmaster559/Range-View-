@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from rv_core import FrameDataset, build_model, features, frame_confusions, mean_iou
+from rv_core import FrameDataset, build_model, features, frame_confusions, mean_iou, runtime_provenance
 
 
 CONFIGS = ("C0", "C1", "C2", "C3")
@@ -80,6 +80,19 @@ def check(root, weather):
         if not (root / "04_runs" / f"SALSA_s{seed}" / "best.pth").is_file()
     ]
     print(f"SALSA: missing best.pth for seeds {salsa_missing}")
+    default_manifest = Path(__file__).resolve().parent / "manifests" / "data_checksums.sha256"
+    if default_manifest.is_file():
+        from rv_workflow_tools import verify_data_manifest
+
+        v = verify_data_manifest(root, default_manifest)
+        print(f"Manifest verify ({default_manifest.name}): matched={v['matched']}/{v['total']}, ok={v['ok']}")
+        if not v["ok"]:
+            raise ValueError(f"EXP_ROOT checksum mismatch: missing={v['missing'][:3]}, mismatched={v['mismatched'][:3]}")
+    else:
+        print(
+            f"Manifest info: {default_manifest.name} not found yet "
+            "(optional: run `python rv_experiment.py manifest --root <EXP_ROOT> --manifest-mode generate` once on data host)"
+        )
 
 
 def smoke(root, device):
@@ -193,6 +206,7 @@ def confirm(root, args, device, out):
                 out_dir=out,
             )
             comp["per_run"] = rows
+            comp["provenance"] = runtime_provenance(device=device)
             report(out / f"comparison_{args.weather}_{weather}.json", comp)
         return
 
@@ -343,6 +357,7 @@ def bench(root, args, device, out):
         amp=device.type == "cuda",
         repeats=args.repeats,
         seed=args.seed,
+        provenance=runtime_provenance(device=device),
         metrics=metrics,
     )
     report(out / f"latency_{args.weather}.json", result)
@@ -353,7 +368,19 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument(
         "action",
-        choices=("check", "smoke", "screen", "confirm", "bench", "baseline", "diagnose", "intervene", "fit"),
+        choices=(
+            "check",
+            "smoke",
+            "screen",
+            "confirm",
+            "bench",
+            "baseline",
+            "diagnose",
+            "intervene",
+            "fit",
+            "manifest",
+            "pack-reports",
+        ),
     )
     p.add_argument("--root", type=Path, default=Path(os.environ.get("EXP_ROOT", ".")))
     p.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
@@ -374,6 +401,14 @@ def main():
     p.add_argument("--tau", type=float, default=0.20)
     p.add_argument("--blend-a", type=float, default=0.50)
     p.add_argument("--out-dir", type=Path, default=None)
+    p.add_argument("--manifest-mode", choices=("verify", "generate"), default="verify")
+    p.add_argument(
+        "--manifest-file",
+        type=Path,
+        default=Path(__file__).resolve().parent / "manifests" / "data_checksums.sha256",
+    )
+    p.add_argument("--include-frames", action="store_true")
+    p.add_argument("--tag", type=str, default=None, help="report directory tag under reports/")
     p.add_argument(
         "--raw-dir",
         type=Path,
@@ -400,6 +435,29 @@ def main():
 
     if args.action == "check":
         check(root, args.weather)
+        return
+    if args.action == "manifest":
+        from rv_workflow_tools import generate_data_manifest, verify_data_manifest
+
+        repo_dir = Path(__file__).resolve().parent
+        if args.manifest_mode == "generate":
+            res = generate_data_manifest(
+                root, args.manifest_file, include_frames=args.include_frames, repo_dir=repo_dir
+            )
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+            return
+        res = verify_data_manifest(root, args.manifest_file)
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        if not res["ok"]:
+            raise SystemExit(1)
+        return
+    if args.action == "pack-reports":
+        from rv_workflow_tools import pack_reports
+
+        repo_dir = Path(__file__).resolve().parent
+        src = args.out_dir.resolve() if args.out_dir else None
+        res = pack_reports(root, repo_dir=repo_dir, tag=args.tag, source_dir=src)
+        print(json.dumps(res, indent=2, ensure_ascii=False))
         return
 
     device = require_device(args.device)

@@ -3,6 +3,8 @@
 import hashlib
 import importlib.util
 import json
+import platform
+import subprocess
 import sys
 from functools import lru_cache
 from pathlib import Path, PureWindowsPath
@@ -149,6 +151,43 @@ def file_sha256(path):
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def runtime_provenance(repo_dir=None, device=None):
+    """Return best-effort git/python/torch/cuda metadata without failing offline."""
+    repo = Path(repo_dir).resolve() if repo_dir is not None else Path(__file__).resolve().parent
+    git_commit = None
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "--short", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if proc.returncode == 0:
+            git_commit = proc.stdout.strip() or None
+    except (OSError, subprocess.SubprocessError):
+        git_commit = None
+
+    cuda_avail = torch.cuda.is_available()
+    dev_name = None
+    if device is not None and torch.device(device).type == "cuda" and cuda_avail:
+        dev_name = torch.cuda.get_device_name(torch.device(device))
+    elif cuda_avail:
+        dev_name = torch.cuda.get_device_name(0)
+    else:
+        dev_name = platform.processor() or platform.machine()
+
+    return {
+        "git_commit": git_commit,
+        "hostname": platform.node() or None,
+        "platform": platform.platform(),
+        "python_version": platform.python_version(),
+        "torch_version": str(torch.__version__),
+        "cuda_version": torch.version.cuda,
+        "cuda_available": bool(cuda_avail),
+        "device_name": dev_name,
+    }
 
 
 def build_model(root, config):

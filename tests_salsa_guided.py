@@ -22,6 +22,7 @@ from rv_core import build_salsa, frame_confusions, legacy_module  # noqa: E402
 from rv_eval import compare_from_npz  # noqa: E402
 from rv_salsa_diag import run_diagnose, run_intervene  # noqa: E402
 from rv_train import train_salsa_pair  # noqa: E402
+from rv_workflow_tools import generate_data_manifest, pack_reports, verify_data_manifest  # noqa: E402
 
 
 def _make_synthetic_dataset(root: Path, n_frames: int = 2, h: int = 64, w: int = 2048):
@@ -350,6 +351,29 @@ class SalsaGuidedUnitTests(unittest.TestCase):
             )
             self.assertEqual(check_proc.returncode, 0, msg=f"check failed:\n{check_proc.stdout}\n{check_proc.stderr}")
             self.assertIn("SALSA: missing best.pth for seeds [123, 2024]", check_proc.stdout)
+
+            # 6) Verify data manifest generate/verify + corruption detection + lightweight pack_reports
+            manifest_path = Path(td) / "data_checksums.sha256"
+            gen = generate_data_manifest(exp_root, manifest_path, include_frames=True, repo_dir=REPO_ROOT)
+            self.assertGreaterEqual(gen["count"], 8)
+            ver = verify_data_manifest(exp_root, manifest_path)
+            self.assertTrue(ver["ok"])
+            self.assertEqual(ver["matched"], gen["count"])
+
+            split_json = exp_root / "02_processed" / "splits" / "dense_fog_split.json"
+            split_json.write_text(split_json.read_text(encoding="utf-8") + " ", encoding="utf-8")
+            ver_bad = verify_data_manifest(exp_root, manifest_path)
+            self.assertFalse(ver_bad["ok"])
+            self.assertEqual(len(ver_bad["mismatched"]), 1)
+
+            fake_repo = Path(td) / "fake_repo"
+            fake_repo.mkdir()
+            packed = pack_reports(exp_root, repo_dir=fake_repo, tag="unit_test_host")
+            report_dir = Path(packed["report_dir"])
+            self.assertTrue((report_dir / "ENVIRONMENT.json").is_file())
+            self.assertGreater(packed["file_count"], 0)
+            packed_suffixes = {p.suffix.lower() for p in report_dir.rglob("*") if p.is_file()}
+            self.assertFalse(packed_suffixes & {".pt", ".pth", ".npz"})
 
 
 if __name__ == "__main__":

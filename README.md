@@ -16,7 +16,8 @@
 
 | 文件 | 核心职责 | 主要接口 / 类 |
 | --- | --- | --- |
-| `rv_experiment.py` | 统一 CLI 总入口 | `check` / `smoke` / `diagnose` / `intervene` / `fit` / `confirm` / `bench` / `screen` / `baseline` |
+| `rv_experiment.py` | 统一 CLI 总入口 | `check` / `manifest` / `smoke` / `diagnose` / `intervene` / `fit` / `confirm` / `bench` / `pack-reports` |
+| `rv_workflow_tools.py` | 跨机数据校验与报告打包 | `generate_data_manifest`、`verify_data_manifest`、`pack_reports` |
 | `03_code/salsa_model.py` | 纯模型结构与物理几何算子 | `compute_coarse_grid`、`bilinear_neighbors`、`compute_conflict_info`、`SalsaNextLite` |
 | `rv_salsa_diag.py` | Task A/B 诊断与 Task C 冻结介入 | `run_diagnose`（冲突分箱、`Oracle` 上界、组图）、`run_intervene`（`orig`/`guided`/`permuted` 负对照与不变性核验） |
 | `rv_train.py` | 配对训练调度 | `train`（`C0`–`C3`）、`train_salsa_pair` / `train_salsa_arm`（`SALSA-full` vs `SALSA-guided`） |
@@ -26,9 +27,14 @@
 | `rv_projection.py` | 原始点云投影 | `project`（用于 `--raw-dir` 端到端主机延迟基准测试） |
 | `tests_salsa_guided.py` | CPU 单元测试与合成数据端到端验证 | `unittest` 6 项完整校验（双线性等价、中位数、`a=0`、`permute` 负对照与反向梯度等） |
 
-### 1.2 辅助脚本与历史代码
+### 1.2 辅助脚本与跨机协同目录
 
+- `.github/workflows/ci.yml`：每次推送到 `main` 或发起 PR 时自动执行 CPU `smoke` 与 `tests_salsa_guided.py`，防止未验证代码合入主干。
+- `manifests/`：跨机数据/权重校验清单目录（`data_checksums.sha256`）。
+- `reports/`：通过 `pack-reports` 抽取出的轻量结果摘要目录（`.csv` / `.json` / `.png` / `ENVIRONMENT.json`，不含权重）。
 - `scripts/run_beyond_salsa.ps1` / `scripts/run_beyond_salsa.sh`：跨平台一键脚本（分阶段执行 `preflight` / `diagnose` / `train` / `all`）。
+- `scripts/stage_exp_root.ps1` / `scripts/stage_exp_root.sh`：云盘/网络盘 <-> 本地 SSD 数据暂存与结果回传脚本。
+- `scripts/freeze_env.ps1` / `scripts/freeze_env.sh`：在主力训练机锁定当前 Python/PyTorch/CUDA 包版本到 `requirements-lock.txt`。
 - `notebooks/RangeView_BeyondSALSA_Colab.ipynb`：Google Colab GPU 一键执行 Notebook。
 - `run_4070.ps1`：旧版 `B1`/`B2`/`C0`–`C3` 基准流水线脚本。
 - `03_code/s00_* ~ s26_*`：历史基线脚本（`s23_train_method_baseline.py` 已复用 `03_code/salsa_model.py`，`s07_train_joint.py` 供 `B1`/`B2`/`B2c` 权重还原使用）。
@@ -225,7 +231,49 @@ python rv_experiment.py bench \
 
 ---
 
-## 5. 超越验收门禁（参考）
+## 5. 跨机器运行与结果回传流程（标准协同优化）
+
+1. **GitHub Actions CI 门禁**（`.github/workflows/ci.yml`）  
+   每次推向 `main` 都会在 GitHub 云端自动跑 `python rv_experiment.py smoke --root . --device cpu` 与 `python tests_salsa_guided.py`，只有测试全绿才代表主干可用。
+
+2. **数据与基线权重 SHA256 一致性校验**  
+   - 在拥有权威数据集与历史基线权重的机器运行一次：
+     ```bash
+     python rv_experiment.py manifest --root "$EXP_ROOT" --manifest-mode generate
+     git add manifests/data_checksums.sha256 && git commit -m "Record EXP_ROOT checksums" && git push
+     ```
+     （如需连同全部 `.npz` 帧一起校验，可追加 `--include-frames`。）
+   - 其他机器 `git clone` 并准备完 `$EXP_ROOT` 后，执行 `python rv_experiment.py check --root "$EXP_ROOT"` 会自动校验该清单是否完整且无损坏/错版文件。
+
+3. **网盘/挂载盘暂存到本地 SSD 加速**  
+   在 Colab Drive FUSE 或远程共享盘环境下直接读数万小文件 `.npz` 较慢，先暂存到本地 NVMe 再运行、跑完只同步新产物：
+   ```bash
+   bash scripts/stage_exp_root.sh "/path/to/drive_exp_root" "/tmp/local_exp_root" sync_in
+   export EXP_ROOT="/tmp/local_exp_root"
+   # ... 运行 diagnose / intervene / fit / confirm / bench ...
+   bash scripts/stage_exp_root.sh "/path/to/drive_exp_root" "/tmp/local_exp_root" sync_out
+   ```
+   Windows 对应使用 `scripts/stage_exp_root.ps1 -CloudRoot ... -LocalRoot ... -Mode sync_in|sync_out`。
+
+4. **轻量结果一键打包进 `reports/` 回传 Git**  
+   实验完成后，无需拷走几十 MB/GB 权重，一条命令抽取全部 `.csv` / `.json` / `.png` 及环境指纹（自动过滤 `.pt`/`.pth`/`.npz`）：
+   ```bash
+   python rv_experiment.py pack-reports --root "$EXP_ROOT" --tag 4070_exp1
+   git add reports/ && git commit -m "Add 4070_exp1 results" && git push
+   ```
+   然后你在另一台机 `git pull` 即可直接查看全部图表、置信区间和日志。
+
+5. **运行环境版本锁定与溯源**  
+   - 在主力运行机锁定当前依赖栈：
+     ```bash
+     bash scripts/freeze_env.sh          # Linux/Colab -> requirements-lock.txt
+     .\scripts\freeze_env.ps1            # Windows      -> requirements-lock.txt
+     ```
+   - `diagnose`（`manifest.json`）、`confirm`（`comparison_*.json`）、`bench`（`latency_*.json`）及 `pack-reports`（`ENVIRONMENT.json`）均会自动记录 `git_commit`、`python_version`、`torch_version`、`cuda_version` 和 GPU 型号。
+
+---
+
+## 6. 超越验收门禁（参考）
 
 1. **准确率门禁**：相对同条件 `SALSA-full` 至少提升 `+1.0` 个百分点（`+0.010` mIoU），跨帧/场景配对 Bootstrap 95% 置信区间下界 `> 0`，跨四天气均值不退步（`>= 0`）。
-2. **资源门禁**：总参数量 `<= 5M`；目标部署设备 RTX 4070 上 `batch=1` 端到端 `p95` 延迟 `<= 30 ms`。
+2. **资源门禁**：总参数量 `<= 5M`；**最终部署延迟 `batch=1, p95 <= 30 ms` 必须在目标 RTX 4070 机器上用 `bench` 实测确认**。
