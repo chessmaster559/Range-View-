@@ -36,6 +36,7 @@
 - `scripts/stage_exp_root.ps1` / `scripts/stage_exp_root.sh`：云盘/网络盘 <-> 本地 SSD 数据暂存与结果回传脚本。
 - `scripts/freeze_env.ps1` / `scripts/freeze_env.sh`：在主力训练机锁定当前 Python/PyTorch/CUDA 包版本到 `requirements-lock.txt`。
 - `notebooks/RangeView_BeyondSALSA_Colab.ipynb`：Google Colab GPU 一键执行 Notebook。
+- `03_code/d7_formal_confirm.py` 与 `03_code/run_next_steps.{ps1,sh}`：**路线 A — 方向七（雪天语义可判定性 + 方位空洞/回波一致性占据联合学习）** 正式预算确认脚本（支持 3 种子 `42/123/2024`、`CosineAnnealingLR` + `GradScaler`、`best.pth` 保存与 10,000 次配对帧级 Bootstrap）。
 - `run_4070.ps1`：旧版 `B1`/`B2`/`C0`–`C3` 基准流水线脚本。
 - `03_code/s00_* ~ s26_*`：历史基线脚本（`s23_train_method_baseline.py` 已复用 `03_code/salsa_model.py`，`s07_train_joint.py` 供 `B1`/`B2`/`B2c` 权重还原使用）。
 - `轻量RangeView实验与实现方案.md`：初代架构与对照实验说明。
@@ -290,3 +291,30 @@ python rv_experiment.py bench \
 
 1. **准确率门禁**：相对同条件 `SALSA-full` 至少提升 `+1.0` 个百分点（`+0.010` mIoU），跨帧/场景配对 Bootstrap 95% 置信区间下界 `> 0`，跨四天气均值不退步（`>= 0`）。
 2. **资源门禁**：总参数量 `<= 5M`；**最终部署延迟 `batch=1, p95 <= 30 ms` 必须在目标 RTX 4070 机器上用 `bench` 实测确认**。
+
+---
+
+## 7. 路线 A：方向七正式预算确认（`snow` 语义可判定性 + 方位空洞/回波一致性）
+
+> 注：方向十一（`SALSA-guided`）在验证集 `Task C` 触发 `No-Go` 后已规范封存；主线按路线 A 推进方向七（`03_code/d7_formal_confirm.py`）。
+
+- **一键运行三颗种子（`42 / 123 / 2024`）并出 10,000 次配对 Bootstrap 汇总**：
+  - Linux / macOS：
+    ```bash
+    bash 03_code/run_next_steps.sh "$EXP_ROOT"
+    ```
+  - Windows PowerShell：
+    ```powershell
+    .\03_code\run_next_steps.ps1 -ExperimentRoot "$EXP_ROOT"
+    ```
+- **或分种子独立执行**：
+  ```bash
+  python 03_code/d7_formal_confirm.py --root "$EXP_ROOT" --seed 42
+  python 03_code/d7_formal_confirm.py --root "$EXP_ROOT" --seed 123
+  python 03_code/d7_formal_confirm.py --root "$EXP_ROOT" --seed 2024
+  python 03_code/d7_formal_confirm.py --root "$EXP_ROOT" --summarize
+  ```
+- **输出产物**：
+  - 模型权重：`04_runs/d7_formal/{baseline,occ_only,mtl,ray_joint}_s{seed}/best.pth`
+  - 结果汇总：`05_results/d7_formal_confirm.json`（含三颗种子 `MEAN±SD (ddof=1)`、`recall@5%FPR`、逐帧 `frame_aps` 与 10,000 次配对 Bootstrap 95% CI）。
+  - 自检单测：`python tests_d7_confirm.py`
