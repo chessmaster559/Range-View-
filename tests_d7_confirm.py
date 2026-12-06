@@ -71,6 +71,23 @@ class D7FormalConfirmTests(unittest.TestCase):
         occ = d7.occ_targets(m, "geom", seed=42)
         np.testing.assert_allclose(occ[0], np.array([-1.0, 1.0, 0.0, 0.0, 1.0, 1.0, -1.0], dtype=np.float32))
 
+        # Bit-for-bit parity against original per-row loop across 0, 1, 2+ returns
+        rng = np.random.default_rng(9)
+        m_rand = rng.random((16, 64)) < 0.25
+        m_rand[0, :] = False
+        m_rand[1, :] = False
+        m_rand[1, 17] = True
+        ref = np.full(m_rand.shape, -1.0, np.float32)
+        for i in range(m_rand.shape[0]):
+            idx = np.where(m_rand[i])[0]
+            if len(idx) < 2:
+                continue
+            ref[i, idx] = 1.0
+            for a, b in zip(idx[:-1], idx[1:]):
+                if b - a > 1:
+                    ref[i, a + 1 : b] = 0.0
+        np.testing.assert_array_equal(d7.occ_targets(m_rand, "geom", seed=0), ref)
+
         sh1 = d7.occ_targets(m, "shuffle", seed=123)
         sh2 = d7.occ_targets(m, "shuffle", seed=123)
         np.testing.assert_array_equal(sh1, sh2)
@@ -119,6 +136,32 @@ class D7FormalConfirmTests(unittest.TestCase):
             pairs = {b["comparison"]: b for b in data["_summary"]["paired_bootstrap"]}
             self.assertIn("ray_joint-baseline", pairs)
             self.assertIn("ray_joint-mtl", pairs)
+
+            # Verify auto-skip without overwriting completed configs
+            ckpt_mtime = (exp_root / "04_runs" / "d7_formal" / "ray_joint_s42" / "best.pth").stat().st_mtime
+            proc_skip = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "03_code" / "d7_formal_confirm.py"),
+                    "--root",
+                    str(exp_root),
+                    "--seed",
+                    "42",
+                    "--cfgs",
+                    "ray_joint",
+                    "--device",
+                    "cpu",
+                ],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc_skip.returncode, 0, msg=proc_skip.stderr)
+            self.assertIn("[skip][seed42] ray_joint", proc_skip.stdout)
+            self.assertEqual(
+                (exp_root / "04_runs" / "d7_formal" / "ray_joint_s42" / "best.pth").stat().st_mtime,
+                ckpt_mtime,
+            )
 
 
 if __name__ == "__main__":

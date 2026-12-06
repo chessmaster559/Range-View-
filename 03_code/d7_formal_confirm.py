@@ -31,6 +31,12 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
 
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8")
+    except Exception:
+        pass
+
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parent
 for _p in (str(HERE), str(REPO_ROOT)):
@@ -110,6 +116,9 @@ except ImportError:
             return seg, dec
 
 
+if torch.cuda.is_available():
+    torch.backends.cudnn.benchmark = True
+
 SEEDS = (42, 123, 2024)
 CFGS = ("baseline", "occ_only", "mtl", "ray_joint")
 
@@ -140,17 +149,15 @@ def occ_targets(m, mode: str, seed: int) -> np.ndarray:
     """Compute per-scanline azimuthal gap-vs-return occupancy target (-1 ignore, 0 free, 1 occ)."""
     if mode == "none":
         return np.empty((1,), dtype=np.float32)
-    m = m.astype(bool)
-    height, width = m.shape
-    occ = np.full((height, width), -1.0, np.float32)
-    for i in range(height):
-        idx = np.where(m[i])[0]
-        if len(idx) < 2:
-            continue
-        occ[i, idx] = 1.0
-        for a, b in zip(idx[:-1], idx[1:]):
-            if b - a > 1:
-                occ[i, a + 1 : b] = 0.0
+    m = np.asarray(m, dtype=bool)
+    row_ok = m.sum(axis=1, keepdims=True) >= 2
+    prefix = np.maximum.accumulate(m, axis=1)
+    suffix = np.maximum.accumulate(m[:, ::-1], axis=1)[:, ::-1]
+    between = row_ok & prefix & suffix
+
+    occ = np.full(m.shape, -1.0, dtype=np.float32)
+    occ[row_ok & m] = 1.0
+    occ[between & (~m)] = 0.0
     if mode == "shuffle":
         rng = np.random.RandomState(int(seed) & 0xFFFFFFFF)
         mk = occ >= 0
@@ -325,6 +332,8 @@ def train_cfg(
     dl_te = DataLoader(D7Dataset(rv_dir, sp["test"], "none", seed), batch_size=batch, shuffle=False, **dl_kw)
 
     net = OccNet(cfg).to(dev)
+    if dev.type == "cuda":
+        net = net.to(memory_format=torch.channels_last)
     opt = torch.optim.AdamW(net.parameters(), lr=lr, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs))
     scaler = _make_scaler(dev)
@@ -336,6 +345,8 @@ def train_cfg(
         net.train()
         for x5, seg_t, inv, valid, occ in dl_tr:
             x5 = x5.to(dev, non_blocking=True)
+            if dev.type == "cuda":
+                x5 = x5.contiguous(memory_format=torch.channels_last)
             seg_t = seg_t.to(dev, non_blocking=True)
             inv = inv.to(dev, non_blocking=True)
             valid = valid.to(dev, non_blocking=True)
@@ -369,8 +380,13 @@ def train_cfg(
             bsd = copy.deepcopy(net.state_dict())
         else:
             bad += 1
-            if bad >= patience:
-                break
+        print(
+            f"[seed{seed}][{cfg}] ep {ep + 1}/{epochs} val_auprc={v:.4f} best={best:.4f}@{bep + 1}",
+            flush=True,
+        )
+        if bad >= patience:
+            print(f"[seed{seed}][{cfg}] early stop at ep {ep + 1}", flush=True)
+            break
 
     if bsd is not None:
         net.load_state_dict(bsd)
@@ -383,7 +399,7 @@ def train_cfg(
 
 def paired_frame_bootstrap(d: dict, cand: str, ref: str, n: int = 10000, boot_seed: int = 42):
     """Compute paired frame-level mean delta and 95% bootstrap CI averaged across seeds first."""
-    seeds = [str(s) for s in SEEDS if str(s) in d]
+    seeds = [str(s) for s in SEEDS if str(s) in d and cand in d[str(s)].get("rows", {}) and ref in d[str(s)].get("rows", {})]
     if not seeds:
         return None
     c_mats = np.array([[np.nan if v is None else v for v in d[s]["rows"][cand]["frame_aps"]] for s in seeds], float)
@@ -414,8 +430,8 @@ def summarize_results(out_path: Path, boot_repeats: int = 10000) -> dict:
     d = json.loads(out_path.read_text(encoding="utf-8-sig"))
     summary = {"per_cfg_mean_sd": {}, "per_seed_gates": {}, "paired_bootstrap": []}
     for cfg in CFGS:
-        vals = [d[str(s)]["rows"][cfg]["test_auprc"] for s in SEEDS if str(s) in d]
-        recs = [d[str(s)]["rows"][cfg]["recall_at_5fpr"] for s in SEEDS if str(s) in d]
+        vals = [d[str(s)]["rows"][cfg]["test_auprc"] for s in SEEDS if str(s) in d and cfg in d[str(s)].get("rows", {})]
+        recs = [d[str(s)]["rows"][cfg]["recall_at_5fpr"] for s in SEEDS if str(s) in d and cfg in d[str(s)].get("rows", {})]
         if vals:
             arr = np.array(vals, float)
             r_arr = np.array(recs, float)
@@ -429,7 +445,9 @@ def summarize_results(out_path: Path, boot_repeats: int = 10000) -> dict:
         key = str(s)
         if key not in d:
             continue
-        rows = d[key]["rows"]
+        rows = d[key].get("rows", {})
+        if not all(k in rows for k in ("ray_joint", "baseline", "mtl")):
+            continue
         summary["per_seed_gates"][key] = dict(
             ray_gt_baseline_val=rows["ray_joint"]["best_val_auprc"] > rows["baseline"]["best_val_auprc"],
             ray_gt_mtl_val=rows["ray_joint"]["best_val_auprc"] > rows["mtl"]["best_val_auprc"],
@@ -454,6 +472,8 @@ def main():
     ap.add_argument("--patience", type=int, default=10)
     ap.add_argument("--batch", type=int, default=4)
     ap.add_argument("--lr", type=float, default=1e-3)
+    ap.add_argument("--cfgs", nargs="+", choices=CFGS, default=list(CFGS), help="subset/order of configs to run")
+    ap.add_argument("--force", action="store_true", help="re-run configs already recorded in d7_formal_confirm.json")
     ap.add_argument("--num-workers", type=int, default=None)
     ap.add_argument("--boot-repeats", type=int, default=10000)
     ap.add_argument("--device", choices=("cpu", "cuda"), default="cuda" if torch.cuda.is_available() else "cpu")
@@ -474,8 +494,17 @@ def main():
 
     data = json.loads(out_path.read_text(encoding="utf-8-sig")) if out_path.is_file() else {}
     for seed in seeds_to_run:
-        rows = {}
-        for cfg in CFGS:
+        entry = data.get(str(seed), {})
+        rows = dict(entry.get("rows", {}))
+        for cfg in args.cfgs:
+            ckpt_file = root / "04_runs" / "d7_formal" / f"{cfg}_s{seed}" / "best.pth"
+            if (not args.force) and (cfg in rows) and ckpt_file.is_file():
+                r = rows[cfg]
+                print(
+                    f"[skip][seed{seed}] {cfg:10s} val={r['best_val_auprc']} test={r['test_auprc']} (already saved)",
+                    flush=True,
+                )
+                continue
             rows[cfg] = train_cfg(
                 root,
                 cfg,
@@ -490,13 +519,14 @@ def main():
             r = rows[cfg]
             print(
                 f"[seed{seed}] {cfg:10s} val={r['best_val_auprc']} test={r['test_auprc']} "
-                f"rec@5%={r['recall_at_5fpr']} ep={r['best_epoch']}"
+                f"rec@5%={r['recall_at_5fpr']} ep={r['best_epoch']}",
+                flush=True,
             )
-        data[str(seed)] = dict(
-            rows=rows,
-            protocol=f"460/78/156帧,{args.epochs}ep,patience{args.patience},CosineLR+GradScaler,池化AUPRC选模,test只评一次",
-        )
-        _atomic_json(out_path, data)
+            data[str(seed)] = dict(
+                rows=rows,
+                protocol=f"460/78/156 frames,{args.epochs}ep,patience{args.patience},CosineLR+GradScaler,pooled_AUPRC,test_once",
+            )
+            _atomic_json(out_path, data)
 
     if args.all or args.summarize:
         summary = summarize_results(out_path, boot_repeats=args.boot_repeats)
