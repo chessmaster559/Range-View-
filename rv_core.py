@@ -100,12 +100,18 @@ class FrameDataset(Dataset):
 
 @lru_cache(maxsize=4)
 def legacy_module(root):
-    """Load the original model from the requested experiment, independent of cwd."""
-    source = Path(root).resolve() / "03_code" / "s07_train_joint.py"
-    spec = importlib.util.spec_from_file_location("rv_legacy_s07", source)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    """Load the original s07 model from EXP_ROOT if present, else fall back to this repo."""
+    candidates = [
+        Path(root).resolve() / "03_code" / "s07_train_joint.py",
+        Path(__file__).resolve().parent / "03_code" / "s07_train_joint.py",
+    ]
+    for source in candidates:
+        if source.is_file():
+            spec = importlib.util.spec_from_file_location("rv_legacy_s07", source)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            return module
+    raise FileNotFoundError(f"Could not locate 03_code/s07_train_joint.py in {candidates}")
 
 
 @lru_cache(maxsize=4)

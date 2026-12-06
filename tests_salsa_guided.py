@@ -18,7 +18,7 @@ sys.path.insert(0, str(REPO_ROOT / "03_code"))
 sys.path.insert(0, str(REPO_ROOT))
 
 import salsa_model  # noqa: E402
-from rv_core import build_salsa, frame_confusions  # noqa: E402
+from rv_core import build_salsa, frame_confusions, legacy_module  # noqa: E402
 from rv_eval import compare_from_npz  # noqa: E402
 from rv_salsa_diag import run_diagnose, run_intervene  # noqa: E402
 from rv_train import train_salsa_pair  # noqa: E402
@@ -338,6 +338,18 @@ class SalsaGuidedUnitTests(unittest.TestCase):
 
             self.assertTrue((exp_root / "05_results" / "salsa_guided" / "latency_dense_fog.json").is_file())
             self.assertTrue((exp_root / "05_results" / "salsa_guided" / "comparison_dense_fog_dense_fog.json").is_file())
+
+            # 5) Verify code/data root separation: legacy_module + check work when EXP_ROOT has no 03_code/
+            mod = legacy_module(exp_root)
+            self.assertTrue(hasattr(mod, "LiteUNet"))
+            check_proc = subprocess.run(
+                [sys.executable, str(REPO_ROOT / "rv_experiment.py"), "check", "--root", str(exp_root), "--weather", "dense_fog"],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(check_proc.returncode, 0, msg=f"check failed:\n{check_proc.stdout}\n{check_proc.stderr}")
+            self.assertIn("SALSA: missing best.pth for seeds [123, 2024]", check_proc.stdout)
 
 
 if __name__ == "__main__":

@@ -74,6 +74,12 @@ def check(root, weather):
             )
         ]
         print(f"{name}: missing config/checkpoint for seeds {missing}")
+    salsa_missing = [
+        seed
+        for seed in (42, 123, 2024)
+        if not (root / "04_runs" / f"SALSA_s{seed}" / "best.pth").is_file()
+    ]
+    print(f"SALSA: missing best.pth for seeds {salsa_missing}")
 
 
 def smoke(root, device):
